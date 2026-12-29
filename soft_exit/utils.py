@@ -10,12 +10,14 @@ from soft_exit.types import BossbarState
 from . import state
 from .hide import hide_bar_thread
 
+HIDE_THREAD_JOIN_TIMEOUT = 5.0
+
 
 def transfer_everyone_to_tmp_server_or_kick(server: mcdr.ServerInterface):
     """
     如果临时服务器可用，将所有玩家转移至临时服务器
 
-    否则提出所有玩家并提供理由
+    否则踢出所有玩家并提供理由
     """
 
     servers = try_get_servers(server)
@@ -26,10 +28,10 @@ def transfer_everyone_to_tmp_server_or_kick(server: mcdr.ServerInterface):
     tmp_server = servers.get(state.tmp_server_slug, None)
     playing_players = pure_players(get_player_list())
 
-    if tmp_server is None or tmp_server == node_state.server_data["slug"]:
+    if tmp_server is None or tmp_server["slug"] == node_state.server_data["slug"]:
         for player in playing_players:
             server.execute(
-                f"/kick {player['nickname']} {f'临时服务器{state.tmp_server_slug}不可用'}"
+                f"/kick {player['nickname']} 临时服务器{state.tmp_server_slug}不可用"
             )
         return
 
@@ -46,14 +48,15 @@ def set_custom_progress(value: int, name: str | None = None):
     如果 Bossbar 不在可以自定义的状态，操作将被忽略
     """
 
-    if not state.enable or not state.is_waiting_for_up:
+    bossbar = state.bossbar
+    if not state.enable or not state.is_waiting_for_up or bossbar is None:
         return
-    if state.bossbar.state != BossbarState.Custom:
+    if bossbar.state != BossbarState.Custom:
         return
     value = min(max(value, 0), 100)
     if name is not None:
-        state.bossbar.set_name(name)
-    state.bossbar.set_value(value)
+        bossbar.set_name(name)
+    bossbar.set_value(value)
 
 
 def send_hide_bar_thread():
@@ -65,22 +68,27 @@ def send_hide_bar_thread():
 
     close_hide_bar_thread()
 
-    event = threading.Event()
-    thread = hide_bar_thread(event)  # type: ignore
-    state.stop_hide_bar_thread = (thread, event)
+    with state.hide_bar_lock:
+        event = threading.Event()
+        thread = hide_bar_thread(event)  # type: ignore
+        state.stop_hide_bar_thread = (thread, event)
 
 
 def close_hide_bar_thread():
     """
     终止已有的 Bossbar 隐藏计时器线程（如果有）
 
-    终止是阻塞的
+    带超时等待，避免触发 MCDR Watchdog
     """
 
-    if state.stop_hide_bar_thread is None:
+    with state.hide_bar_lock:
+        entry = state.stop_hide_bar_thread
+        state.stop_hide_bar_thread = None
+
+    if entry is None:
         return
 
-    thread, event = state.stop_hide_bar_thread
-
+    thread, event = entry
     event.set()
-    thread.join()
+    if thread is not threading.current_thread():
+        thread.join(timeout=HIDE_THREAD_JOIN_TIMEOUT)
